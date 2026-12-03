@@ -104,9 +104,11 @@ pub fn decode(text: &str) -> String {
     while let Some(start) = rest.find('&') {
         decoded.push_str(&rest[..start]);
         rest = &rest[start..];
-        let reference = rest[1..]
-            .find(';')
-            .filter(|end| *end <= 10)
+        // A reference's name is at most 10 bytes, so its `;` is looked for no further than that.
+        let reference = rest.as_bytes()[1..]
+            .iter()
+            .take(11)
+            .position(|byte| *byte == b';')
             .and_then(|end| character(&rest[1..=end]).map(|c| (c, end + 2)));
         match reference {
             Some((c, length)) => {
@@ -181,6 +183,36 @@ mod tests {
         assert_eq!(
             escape(r#"<a href="x">Tom & Jerry's</a>"#),
             "&lt;a href=&quot;x&quot;&gt;Tom &amp; Jerry&#039;s&lt;/a&gt;"
+        );
+    }
+
+    #[test]
+    fn decodes_references_and_leaves_the_rest_as_written() {
+        assert_eq!(
+            decode("Q&amp;A &lt;b&gt; &#039;x&#x27; &copy;&nbsp;Acme"),
+            "Q&A <b> 'x' © Acme"
+        );
+        assert_eq!(
+            decode("Tom & Jerry; R&D; &bogus; &é; &;"),
+            "Tom & Jerry; R&D; &bogus; &é; &;"
+        );
+        assert_eq!(decode("&#000000065; &#0000000065;"), "A &#0000000065;");
+        assert_eq!(decode("&amp"), "&amp");
+    }
+
+    #[test]
+    fn an_ampersand_that_starts_no_reference_doesnt_search_the_rest_of_the_text() {
+        let text = "R & D ".repeat(400_000);
+
+        let started = std::time::Instant::now();
+        let decoded = decode(&text);
+
+        assert_eq!(decoded, text);
+        assert!(
+            started.elapsed().as_secs() < 2,
+            "decoding {} bytes took {:?}",
+            text.len(),
+            started.elapsed()
         );
     }
 }
