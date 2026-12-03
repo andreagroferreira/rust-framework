@@ -162,10 +162,17 @@ impl Context {
         let value = match serde_json::to_value(value) {
             Ok(value) => value,
             Err(error) => {
-                crate::foundation::telemetry::logging(
-                    &error,
-                    || tracing::error!(key, %error, "the context value can't be serialized as JSON, so it wasn't added"),
-                );
+                crate::foundation::telemetry::logging(&error, || {
+                    if hidden {
+                        // The error may quote the value, which a hidden value keeps out of the logs...
+                        tracing::error!(
+                            key,
+                            "the hidden context value can't be serialized as JSON, so it wasn't added"
+                        );
+                    } else {
+                        tracing::error!(key, %error, "the context value can't be serialized as JSON, so it wasn't added");
+                    }
+                });
                 return;
             }
         };
@@ -222,6 +229,82 @@ mod tests {
             assert!(!has("user_id"));
             assert_eq!(get_hidden::<String>("token"), None);
         });
+    }
+
+    /// Records the fields of every event, as a log channel would write them.
+    #[derive(Clone, Default)]
+    struct Events(Arc<std::sync::Mutex<Vec<Fields>>>);
+
+    type Fields = Vec<(String, String)>;
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Events {
+        fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+            struct Visitor(Fields);
+
+            impl tracing::field::Visit for Visitor {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    self.0.push((field.name().to_owned(), format!("{value:?}")));
+                }
+
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    self.0.push((field.name().to_owned(), value.to_owned()));
+                }
+            }
+
+            let mut fields = Visitor(vec![("level".to_owned(), event.metadata().level().to_string())]);
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+    }
+
+    /// A value whose serialization fails with an error that quotes it.
+    struct Quoted(&'static str);
+
+    impl Serialize for Quoted {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom(format!("{} has no JSON form", self.0)))
+        }
+    }
+
+    #[test]
+    fn a_hidden_value_that_cant_be_serialized_stays_out_of_the_log() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let events = Events::default();
+
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(events.clone()), || {
+            context().sync_scope(|| {
+                add("tenant", Quoted("acme"));
+                add_hidden("token", Quoted("the-secret"));
+
+                assert!(!has("tenant"));
+                assert_eq!(get_hidden::<Value>("token"), None);
+            });
+        });
+
+        let field = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        assert_eq!(
+            *events.0.lock().unwrap(),
+            [
+                vec![
+                    field("level", "ERROR"),
+                    field(
+                        "message",
+                        "the context value can't be serialized as JSON, so it wasn't added"
+                    ),
+                    field("key", "tenant"),
+                    field("error", "acme has no JSON form"),
+                ],
+                vec![
+                    field("level", "ERROR"),
+                    field(
+                        "message",
+                        "the hidden context value can't be serialized as JSON, so it wasn't added"
+                    ),
+                    field("key", "token"),
+                ],
+            ]
+        );
     }
 
     #[test]
