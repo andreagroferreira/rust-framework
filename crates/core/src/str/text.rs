@@ -54,22 +54,29 @@ pub(super) fn excerpt(text: &str, phrase: &str, radius: usize) -> Option<String>
 }
 
 fn find_ignoring_case(text: &str, phrase: &str) -> Option<(usize, usize)> {
-    let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
+    // Each character becomes one character, so a match's position counts the same characters in
+    // both texts, and one search of the folded text does the work of a comparison at every position.
+    let fold = |value: &str| -> String {
+        value
+            .chars()
+            .map(|c| c.to_lowercase().next().unwrap_or(c))
+            .collect()
+    };
+    let folded = fold(text);
+    let found = folded.find(&fold(phrase))?;
 
-    text.char_indices()
+    let mut boundaries = text
+        .char_indices()
         .map(|(index, _)| index)
         .chain([text.len()])
-        .find_map(|start| {
-            let mut rest = text[start..].char_indices();
-            for wanted in phrase.chars() {
-                let (_, c) = rest.next()?;
-                if lower(c) != lower(wanted) {
-                    return None;
-                }
-            }
-            let end = rest.next().map_or(text.len(), |(index, _)| start + index);
-            Some((start, end))
-        })
+        .skip(folded[..found].chars().count());
+    let start = boundaries.next()?;
+    let end = match phrase.chars().count() {
+        0 => start,
+        length => boundaries.nth(length - 1)?,
+    };
+
+    Some((start, end))
 }
 
 pub(super) fn mask(value: &str, character: char, range: impl RangeBounds<usize>) -> String {
@@ -246,6 +253,7 @@ mod tests {
     #[case("This is my name", "", 4, Some("This..."))]
     #[case("This is my name", "my", 0, Some("...my..."))]
     #[case("Ölçü birimi", "birimi", 2, Some("...ü birimi"))]
+    #[case("Say İstanbul now", "istanbul", 2, Some("...y İstanbul n..."))]
     #[case("This is my name", "nothing", 3, None)]
     fn excerpts_surround_the_phrase(
         #[case] text: &str,
@@ -254,6 +262,24 @@ mod tests {
         #[case] expected: Option<&str>,
     ) {
         assert_eq!(excerpt(text, phrase, radius).as_deref(), expected);
+    }
+
+    #[test]
+    fn a_phrase_that_nearly_matches_everywhere_isnt_compared_in_full_at_each_position() {
+        let text = "a".repeat(200_000);
+        let phrase = format!("{}b", "a".repeat(8_000));
+
+        let started = std::time::Instant::now();
+        let found = excerpt(&text, &phrase, 10);
+
+        assert_eq!(found, None);
+        assert!(
+            started.elapsed().as_secs() < 2,
+            "searching {} characters for {} took {:?}",
+            text.len(),
+            phrase.len(),
+            started.elapsed()
+        );
     }
 
     #[test]
