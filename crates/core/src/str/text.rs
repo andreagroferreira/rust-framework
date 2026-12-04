@@ -56,12 +56,7 @@ pub(super) fn excerpt(text: &str, phrase: &str, radius: usize) -> Option<String>
 fn find_ignoring_case(text: &str, phrase: &str) -> Option<(usize, usize)> {
     // Each character becomes one character, so a match's position counts the same characters in
     // both texts, and one search of the folded text does the work of a comparison at every position.
-    let fold = |value: &str| -> String {
-        value
-            .chars()
-            .map(|c| c.to_lowercase().next().unwrap_or(c))
-            .collect()
-    };
+    let fold = |value: &str| -> String { value.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect() };
     let folded = fold(text);
     let found = folded.find(&fold(phrase))?;
 
@@ -265,20 +260,28 @@ mod tests {
     }
 
     #[test]
-    fn a_phrase_that_nearly_matches_everywhere_isnt_compared_in_full_at_each_position() {
-        let text = "a".repeat(200_000);
-        let phrase = format!("{}b", "a".repeat(8_000));
+    fn a_longer_phrase_doesnt_multiply_the_cost_of_searching_the_text() {
+        // The phrase nearly matches at every position, so comparing it in full at each position
+        // would make the search 16 times slower for a 16 times longer phrase.
+        let text = "a".repeat(50_000);
+        let search = |length: usize| {
+            let phrase = format!("{}b", "a".repeat(length));
+            (0..5)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    assert_eq!(excerpt(&text, &phrase, 10), None);
+                    started.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
 
-        let started = std::time::Instant::now();
-        let found = excerpt(&text, &phrase, 10);
+        let short = search(50);
+        let long = search(800);
 
-        assert_eq!(found, None);
         assert!(
-            started.elapsed().as_secs() < 2,
-            "searching {} characters for {} took {:?}",
-            text.len(),
-            phrase.len(),
-            started.elapsed()
+            long < short * 4,
+            "a 16 times longer phrase took {long:?} instead of {short:?}"
         );
     }
 
