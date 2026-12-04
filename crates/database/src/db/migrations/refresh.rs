@@ -2,8 +2,7 @@
 //!
 //! Each test borrows a database of its own, called a slot, for as long as it runs. Slots are
 //! numbered copies of the configured database, such as `laravel_test_1`. A file lock marks the
-//! slots in use, so tests on other threads and in other processes take other slots. A process
-//! keeps the lock of a slot it gave back, for its next test to take. Each
+//! slots in use, so tests on other threads and in other processes take other slots. Each
 //! connection runs in a transaction that begins when it connects and never commits, so the slot is
 //! unchanged when the test gives it back.
 //!
@@ -19,9 +18,8 @@
 //!
 //! [`ApplicationBuilder::refresh_database`]: crate::foundation::ApplicationBuilder::refresh_database
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions, TryLockError};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::database::drop_all;
@@ -281,30 +279,19 @@ async fn rebuild(
     Ok(())
 }
 
-/// The locked files of the slots this process's tests gave back, by their paths.
-///
-/// A child process holds a copy of its parent's open files until it runs its program, and a file
-/// lock lasts until every copy is closed. A test that closed its lock file could therefore find the
-/// slot still taken a moment later, by a child that another thread started, and move to a slot
-/// nobody built. Keeping the file open, and the lock with it, lets the next test take the slot
-/// without asking the lock.
-static GIVEN_BACK: Mutex<BTreeMap<PathBuf, File>> = Mutex::new(BTreeMap::new());
-
 /// A database that one test uses at a time, held by a lock on a file in the temporary directory.
 struct Slot {
     source: Arc<Source>,
-    /// The locked file and its path, until the slot is given back.
-    lock: Option<(PathBuf, File)>,
+    lock: File,
 }
 
 impl Drop for Slot {
+    /// Unlock instead of relying on closing the file: a child process that another thread is
+    /// starting holds a copy of the file until it runs its program, and the lock lasts until every
+    /// copy is closed, so the next test would find the slot taken and move to one nobody built.
     fn drop(&mut self) {
-        if let Some((path, file)) = self.lock.take() {
-            GIVEN_BACK
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(path, file);
-        }
+        // If unlocking fails, the lock still ends once every copy of the file is closed.
+        let _ = self.lock.unlock();
     }
 }
 
@@ -324,26 +311,21 @@ impl Slot {
         for number in 1.. {
             let suffix = format!("{prefix}{number}");
             let path = directory.join(format!("{}-{suffix}.lock", database.key()));
-            let given_back = GIVEN_BACK.lock().unwrap_or_else(PoisonError::into_inner).remove(&path);
-            let file = match given_back {
-                Some(file) => file,
-                None => {
-                    let file = OpenOptions::new()
-                        .create(true)
-                        .truncate(false)
-                        .write(true)
-                        .open(&path)?;
-                    match file.try_lock() {
-                        Ok(()) => file,
-                        Err(TryLockError::WouldBlock) => continue,
-                        Err(TryLockError::Error(error)) => return Err(error.into()),
-                    }
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)?;
+            match file.try_lock() {
+                Ok(()) => {
+                    return Ok(Some(Self {
+                        source: Arc::new(database.slot(&suffix)),
+                        lock: file,
+                    }));
                 }
-            };
-            return Ok(Some(Self {
-                source: Arc::new(database.slot(&suffix)),
-                lock: Some((path, file)),
-            }));
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(error)) => return Err(error.into()),
+            }
         }
         unreachable!("some slot is always free")
     }
