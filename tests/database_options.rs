@@ -444,6 +444,164 @@ fn pool_of_one() -> ConnectionConfig {
     config
 }
 
+/// A connection whose pool has one connection, on which a query waits up to `acquire_timeout` for it.
+fn waiting_pool(acquire_timeout: Duration) -> ConnectionConfig {
+    let mut config = ConnectionConfig::new("sqlite::memory:");
+    config.max_connections = 1;
+    config.acquire_timeout = acquire_timeout.into();
+    config
+}
+
+/// Start a query on a task of its own and give it the time to reach its wait for a connection.
+async fn waiting_query(
+    connection: &laravel::db::Connection<Sqlite>,
+) -> tokio::task::JoinHandle<laravel::Result<usize>> {
+    let connection = connection.clone();
+    let query = tokio::spawn(async move { Ok(connection.query("SELECT 1").select().await?.len()) });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    query
+}
+
+#[tokio::test]
+async fn a_query_waiting_behind_a_transaction_times_out_as_before() -> laravel::Result<()> {
+    let connection = manager()
+        .connect(waiting_pool(Duration::from_millis(100)))?
+        .typed::<Sqlite>()?;
+    let _held = connection.begin().await?;
+
+    let error = connection.query("SELECT 1").select().await.unwrap_err();
+
+    assert_eq!(error.status(), 503);
+    assert_eq!(
+        error.to_string(),
+        "couldn't acquire a connection to database `on-demand`"
+    );
+    assert!(matches!(
+        error.downcast_ref::<sqlx::Error>(),
+        Some(sqlx::Error::PoolTimedOut)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn queries_wait_without_a_limit_by_default() -> laravel::Result<()> {
+    let connection = manager()
+        .connect(waiting_pool(Duration::from_secs(5)))?
+        .typed::<Sqlite>()?;
+    let held = connection.begin().await?;
+    let waiting = [
+        waiting_query(&connection).await,
+        waiting_query(&connection).await,
+        waiting_query(&connection).await,
+    ];
+
+    held.rollback().await?;
+
+    for query in waiting {
+        assert_eq!(query.await.expect("the query's task should finish")?, 1);
+    }
+    Ok(())
+}
+
+const REFUSED: &str =
+    "couldn't acquire a connection to database `on-demand`: too many queries are already waiting for one";
+
+#[tokio::test]
+async fn a_query_past_the_waiting_limit_is_refused_at_once() -> laravel::Result<()> {
+    let connection = manager()
+        .connect(waiting_pool(Duration::from_secs(5)).max_waiting(1))?
+        .typed::<Sqlite>()?;
+    let _held = connection.begin().await?;
+    let _waiting = waiting_query(&connection).await;
+    let asked = std::time::Instant::now();
+
+    let error = connection.query("SELECT 1").select().await.unwrap_err();
+
+    assert!(
+        asked.elapsed() < Duration::from_secs(1),
+        "the query waited {:?}",
+        asked.elapsed()
+    );
+    assert_eq!(error.status(), 503);
+    assert_eq!(error.to_string(), REFUSED);
+    assert!(matches!(
+        error.downcast_ref::<sqlx::Error>(),
+        Some(sqlx::Error::PoolTimedOut)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_waiting_place_is_free_again_when_its_query_leaves() -> laravel::Result<()> {
+    let connection = manager()
+        .connect(waiting_pool(Duration::from_secs(5)).max_waiting(1))?
+        .typed::<Sqlite>()?;
+    let held = connection.begin().await?;
+
+    let dropped = waiting_query(&connection).await;
+    dropped.abort();
+    assert!(dropped.await.unwrap_err().is_cancelled());
+    let waiting = waiting_query(&connection).await;
+    held.rollback().await?;
+
+    assert_eq!(waiting.await.expect("the query's task should finish")?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_waiting_place_is_free_again_when_its_query_times_out() -> laravel::Result<()> {
+    let timeout = Duration::from_millis(100);
+    let connection = manager()
+        .connect(waiting_pool(timeout).max_waiting(1))?
+        .typed::<Sqlite>()?;
+    let _held = connection.begin().await?;
+    let plain = "couldn't acquire a connection to database `on-demand`";
+
+    let first = connection.query("SELECT 1").select().await.unwrap_err();
+    let asked = std::time::Instant::now();
+    let second = connection.query("SELECT 1").select().await.unwrap_err();
+
+    assert_eq!(first.to_string(), plain);
+    assert_eq!(second.to_string(), plain);
+    assert!(
+        asked.elapsed() >= timeout,
+        "the query waited only {:?}",
+        asked.elapsed()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_waiting_limit_of_zero_lets_no_query_wait() -> laravel::Result<()> {
+    let connection = manager()
+        .connect(waiting_pool(Duration::from_secs(5)).max_waiting(0))?
+        .typed::<Sqlite>()?;
+    assert_eq!(connection.query("SELECT 1").select().await?.len(), 1);
+    let _held = connection.begin().await?;
+    let asked = std::time::Instant::now();
+
+    let error = connection.query("SELECT 1").select().await.unwrap_err();
+
+    assert!(
+        asked.elapsed() < Duration::from_secs(1),
+        "the query waited {:?}",
+        asked.elapsed()
+    );
+    assert_eq!(error.to_string(), REFUSED);
+    Ok(())
+}
+
+#[test]
+fn max_waiting_is_off_by_default_and_shown_by_debug() {
+    let config = ConnectionConfig::new("sqlite::memory:");
+    assert_eq!(config.max_waiting, None);
+
+    let config = config.max_waiting(50);
+
+    assert_eq!(config.max_waiting, Some(50));
+    assert!(format!("{config:?}").contains("max_waiting: Some(50)"));
+}
+
 #[tokio::test]
 async fn a_pool_timeout_has_the_status_503() -> laravel::Result<()> {
     let connection = manager().connect(pool_of_one())?.typed::<Sqlite>()?;
