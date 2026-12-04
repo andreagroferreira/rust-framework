@@ -88,6 +88,56 @@ fn tests_that_run_one_after_another_reuse_one_migrated_database() -> laravel::Re
     Ok(())
 }
 
+/// A child process holds a copy of its parent's open files until it runs its program, the file that
+/// marks a test's database as taken included. The child here takes its time to get there.
+#[cfg(unix)]
+#[test]
+fn a_test_reuses_the_database_given_back_while_a_child_process_starts() -> laravel::Result<()> {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::process::CommandExt as _;
+
+    let root = TempDir::new("refresh-child");
+    let url = sqlite(&root);
+    let (mut started, mut starting) = std::io::pipe()?;
+    let mut child = None;
+
+    test(async || {
+        let app = application(&url, users());
+        count(&app, "SELECT COUNT(*) FROM users").await?;
+        child = Some(std::thread::spawn(move || {
+            let mut slow = std::process::Command::new("true");
+            // SAFETY: the child only writes a byte and sleeps before it runs its program.
+            unsafe {
+                slow.pre_exec(move || {
+                    starting.write_all(b"1")?;
+                    std::thread::sleep(Duration::from_millis(250));
+                    Ok(())
+                });
+            }
+            slow.status()
+        }));
+        // The byte comes from the child, which by then holds its copies.
+        started.read_exact(&mut [0])?;
+        Ok(())
+    })?;
+    test(async || {
+        let app = application(&url, users());
+        count(&app, "SELECT COUNT(*) FROM users").await?;
+        Ok(())
+    })?;
+    child
+        .expect("the first test started a child")
+        .join()
+        .expect("the thread should end")?;
+
+    assert_eq!(
+        files(&root),
+        ["database_unit_1.sqlite"],
+        "the second test should take the database the first gave back"
+    );
+    Ok(())
+}
+
 #[test]
 fn tests_that_run_at_the_same_time_get_databases_of_their_own() -> laravel::Result<()> {
     let root = TempDir::new("refresh-concurrent");
