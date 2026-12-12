@@ -1,8 +1,7 @@
-//! Writes to a many-to-many relation's join rows, through `attach`, `detach`, `sync`, `toggle`,
-//! and `update_join_row`.
+//! Writes to a many-to-many relation's join rows.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::Hash;
+use std::fmt;
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::panic::Location;
@@ -10,11 +9,11 @@ use std::panic::Location;
 use futures_util::future::BoxFuture;
 
 use super::join_row::{JoinItem, JoinRow, JoinValues, Joined, JoinedQuery};
-
 use super::relation::{AnyRelation, JoinMorph, JoinTable};
 use super::{__create_many, CreateBuilder, CreateMany, IntoCreate, Model, Timestamps};
 use crate::Result;
 use crate::db::{Builder, Condition, Source, Values, col};
+use crate::error::ErrorInternals as _;
 use crate::str::Str;
 
 /// The related models of one parent through a `#[belongs_to_many]` relation, such as
@@ -65,16 +64,15 @@ pub struct ManyToMany<P: Model, N: Model, J = ()> {
     join: PhantomData<fn() -> J>,
 }
 
-/// The related keys that [`ManyToMany::sync`] and [`ManyToMany::toggle`] attached, detached, and
-/// updated.
+/// The keys that [`ManyToMany::sync`], [`ManyToMany::sync_without_detaching`], or
+/// [`ManyToMany::toggle`] attached, detached, or updated.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncChanges<K> {
     /// The keys that gained a join row, in the order the call gave them.
     pub attached: Vec<K>,
     /// The keys that lost their join row.
     pub detached: Vec<K>,
-    /// The keys whose existing join row `sync` gave new values, from pairs of related models and
-    /// values.
+    /// The keys whose existing join rows received new values.
     pub updated: Vec<K>,
 }
 
@@ -203,7 +201,7 @@ impl<P: Model, N: Model, J: JoinItem<N>> ManyToMany<P, N, J> {
             if let Some(error) = missing {
                 return Err(error);
             }
-            for rows in runs(rows) {
+            for rows in super::write::runs(rows) {
                 table.insert(rows).await?;
             }
             Ok(())
@@ -282,37 +280,22 @@ impl<P: Model, N: Model, J: JoinItem<N>> ManyToMany<P, N, J> {
         &self,
         related: K,
     ) -> impl Future<Output = Result<SyncChanges<N::Key>>> + Send + use<P, N, J, K> {
-        let wanted = join_rows(related).distinct();
-        self.change(wanted, move |wanted, linked| {
-            let keep: HashSet<&N::Key> = wanted.iter().map(|(key, _)| key).collect();
-            let detached = linked.iter().filter(|key| !keep.contains(key)).cloned().collect();
-            let (attached, updated) = attached_and_updated(wanted, &linked.into_iter().collect());
-            SyncChanges {
-                attached,
-                detached,
-                updated,
-            }
-        })
+        self.sync_rows(join_rows(related), true)
     }
 
-    /// Attaches the models in `related` that aren't linked yet, and returns the keys it attached and
-    /// updated.
+    /// Attaches missing models and updates join rows like [`sync`](Self::sync), keeping all other links.
     ///
-    /// Unlike [`sync`](Self::sync), the method keeps the linked models that aren't in `related`, so
-    /// `detached` is always empty. Unlike [`attach`](Self::attach), it skips the models that are
-    /// already linked. When two calls for one parent run at the same time, both can attach the
-    /// same key.
-    ///
-    /// A pair of related models and [`Values`] sets the values on their join rows. The method sets
-    /// them on the rows it attaches and on the rows that were already linked, which it lists in
-    /// `updated`.
+    /// Returns the attached and updated keys. `detached` is always empty. Concurrent calls can
+    /// both attach the same key.
     ///
     /// ```no_run
     /// # use laravel::model::{BelongsToMany, model};
     /// # #[model] pub struct Post { pub id: i64, #[belongs_to_many] pub tags: BelongsToMany<Tag> }
     /// # #[model] pub struct Tag { pub id: i64 }
-    /// # async fn example(post: Post, rust: Tag, laravel: Tag) -> laravel::Result<()> {
-    /// let changes = post.tags().sync_without_detaching([&rust, &laravel]).await?;
+    /// # async fn example(post: Post) -> laravel::Result<()> {
+    /// post.tags().sync([1, 2]).await?;
+    /// let changes = post.tags().sync_without_detaching([2, 3]).await?;
+    /// assert_eq!(changes.attached, [3]);
     /// assert!(changes.detached.is_empty());
     /// # Ok(()) }
     /// ```
@@ -325,12 +308,36 @@ impl<P: Model, N: Model, J: JoinItem<N>> ManyToMany<P, N, J> {
         &self,
         related: K,
     ) -> impl Future<Output = Result<SyncChanges<N::Key>>> + Send + use<P, N, J, K> {
-        let wanted = join_rows(related).distinct();
-        self.change(wanted, move |wanted, linked| {
-            let (attached, updated) = attached_and_updated(wanted, &linked.into_iter().collect());
+        self.sync_rows(join_rows(related), false)
+    }
+
+    #[track_caller]
+    fn sync_rows(
+        &self,
+        rows: JoinRows<N>,
+        detach_missing: bool,
+    ) -> impl Future<Output = Result<SyncChanges<N::Key>>> + Send + use<P, N, J> {
+        self.change(rows.distinct(), move |wanted, linked| {
+            let detached = if detach_missing {
+                let keep: HashSet<&N::Key> = wanted.iter().map(|(key, _)| key).collect();
+                linked.iter().filter(|key| !keep.contains(key)).cloned().collect()
+            } else {
+                Vec::new()
+            };
+
+            let linked: HashSet<N::Key> = linked.into_iter().collect();
+            let (mut attached, mut updated) = (Vec::new(), Vec::new());
+            for (key, values) in wanted {
+                if !linked.contains(key) {
+                    attached.push(key.clone());
+                } else if values.as_ref().is_some_and(|values| values.len() > 0) {
+                    updated.push(key.clone());
+                }
+            }
+
             SyncChanges {
                 attached,
-                detached: Vec::new(),
+                detached,
                 updated,
             }
         })
@@ -350,7 +357,7 @@ impl<P: Model, N: Model, J: JoinItem<N>> ManyToMany<P, N, J> {
         related: K,
     ) -> impl Future<Output = Result<SyncChanges<N::Key>>> + Send + use<P, N, J, K> {
         let wanted = join_rows(related).distinct();
-        self.change(wanted, move |wanted, linked| {
+        self.change(wanted, |wanted, linked| {
             let linked: HashSet<N::Key> = linked.into_iter().collect();
             let (detached, attached) = wanted
                 .iter()
@@ -555,8 +562,8 @@ impl<P: Model, N: Model, J> Clone for ManyToMany<P, N, J> {
     }
 }
 
-impl<P: Model, N: Model, J> std::fmt::Debug for ManyToMany<P, N, J> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<P: Model, N: Model, J> fmt::Debug for ManyToMany<P, N, J> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ManyToMany")
             .field("table", &self.table)
@@ -579,8 +586,8 @@ impl<P: Model, N: Model, J> Deref for ManyToMany<P, N, J> {
 /// The writes accept a model, a key, a reference to either, or an array, `Vec`, or slice of them.
 /// `#[model]` implements this trait for the model, its key, and references to them.
 ///
-/// In `attach`, `sync`, and `toggle`, a pair of any of these and values gives their join rows the
-/// values. The values have type `V`. For a relation without a join row, they're [`Values`] from
+/// `attach`, both sync methods, and `toggle` accept pairs of related models or keys and join row
+/// values of type `V`. For a relation without a join row, they're [`Values`] from
 /// `db::values!`. For a relation with a join row, they're the relation's
 /// [`JoinValues`](super::JoinValues) from [`joined!`](super::joined). A list of pairs gives each
 /// join row its own values:
@@ -628,19 +635,6 @@ pub trait IntoKeys<N: Model, V = Values> {
     fn __push_keys(self, rows: &mut JoinRows<N>);
 }
 
-/// Returns the keys of `wanted` to attach, which aren't in `linked`, and the keys to update, which
-/// are in `linked` and come with values.
-fn attached_and_updated<K: Clone + Eq + Hash>(wanted: &[(K, Option<Values>)], linked: &HashSet<K>) -> (Vec<K>, Vec<K>) {
-    let (kept, attached): (Vec<_>, Vec<_>) = wanted.iter().partition(|(key, _)| linked.contains(key));
-    let attached = attached.into_iter().map(|(key, _)| key.clone()).collect();
-    let updated = kept
-        .into_iter()
-        .filter(|(_, values)| values.is_some())
-        .map(|(key, _)| key.clone())
-        .collect();
-    (attached, updated)
-}
-
 /// Returns the `column = value` pairs of `table`'s columns that `filter` joins with AND at its top
 /// level.
 fn join_values(filter: &Condition, table: &JoinTable) -> Values {
@@ -658,8 +652,8 @@ fn join_values(filter: &Condition, table: &JoinTable) -> Values {
 #[doc(hidden)]
 pub struct JoinRows<N: Model>(Vec<(N::Key, Option<Values>)>);
 
-impl<N: Model> std::fmt::Debug for JoinRows<N> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<N: Model> fmt::Debug for JoinRows<N> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_tuple("JoinRows").field(&self.0.len()).finish()
     }
 }
@@ -785,16 +779,4 @@ fn join_rows<N: Model, V>(related: impl IntoKeys<N, V>) -> JoinRows<N> {
     let mut rows = JoinRows(Vec::new());
     related.__push_keys(&mut rows);
     rows
-}
-
-/// Splits `rows` into runs of rows with the same columns, so one insert can write each run.
-pub(super) fn runs(rows: Vec<Values>) -> Vec<Vec<Values>> {
-    let mut runs: Vec<Vec<Values>> = Vec::new();
-    for row in rows {
-        match runs.last_mut() {
-            Some(run) if run[0].same_columns(&row) => run.push(row),
-            _ => runs.push(vec![row]),
-        }
-    }
-    runs
 }
